@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Balão de conversa com "?" vazado (evenOdd): o fundo azul aparece no ponto de interrogação. -->
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+        android:pathData="M34,36h40a6,6 0,0 1,6 6v22a6,6 0,0 1,-6 6H52l-10,9v-9h-8a6,6 0,0 1,-6 -6V42a6,6 0,0 1,6 -6z M54,44c-4,0 -7,2.6 -7,6h4c0,-1.4 1.3,-2.4 3,-2.4s3,1 3,2.3c0,2.6 -5,2.4 -5,7.1h4c0,-3 5,-3.3 5,-7.2 0,-3.4 -3.1,-5.8 -7,-5.8z M52,59h4v4h-4z" />
+    <!-- Acento verde-água: "nova resposta". O anel azul recorta o balão. -->
+    <path android:fillColor="#0B3D91"
+        android:pathData="M69,40a7,7 0,1 0,14 0a7,7 0,1 0,-14 0z" />
+    <path android:fillColor="#2EC4B6"
+        android:pathData="M71.5,40a4.5,4.5 0,1 0,9 0a4.5,4.5 0,1 0,-9 0z" />
+</vector>

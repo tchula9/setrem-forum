@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Tema base da janela; as cores reais vêm do tema Compose (SetremForumTheme). -->
+    <style name="Theme.SetremForum" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+    </style>
+
+    <!-- Splash (core-splashscreen): fundo azul institucional e o balão com "?". -->
+    <style name="Theme.SetremForum.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/ic_launcher_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+        <item name="postSplashScreenTheme">@style/Theme.SetremForum</item>
+    </style>
+</resources>

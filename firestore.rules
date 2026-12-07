@@ -1,0 +1,319 @@
+rules_version = '2';
+
+// SETREM Fórum — regras do Cloud Firestore.
+// Tudo é negado por padrão; só o que está explicitamente liberado abaixo funciona.
+// Modelo de dados: docs/DESIGN.md §3.
+//
+// Cada escrita derivada (contador, notificação) precisa vir no MESMO lote/transação do evento
+// que a justifica, e as regras conferem os dois lados com exists/existsAfter/get/getAfter.
+// Limite do Firestore: 10 chamadas de acesso a documentos por operação e 20 por lote/transação.
+// Lotes mais caros (cobertos por testes em tests/firestore-rules): resposta + replyCount/replyOp
+// + REPLY (~9 chamadas), trocar a solução apagando uma SOLUTION e criando outra (~8), descurtir
+// apagando a LIKE (~6). Notificações têm id determinístico por evento (REPLY_<resposta>,
+// LIKE_<post>_<remetente>, SOLUTION_<resposta>): no máximo uma por evento.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- Auxiliares ----------
+
+    function postPath(id) {
+      return /databases/$(database)/documents/posts/$(id);
+    }
+
+    function userPath(id) {
+      return /databases/$(database)/documents/users/$(id);
+    }
+
+    function likePath(postId, uid) {
+      return /databases/$(database)/documents/posts/$(postId)/likes/$(uid);
+    }
+
+    // Conta com e-mail @setrem.com.br (ou subdomínio), verificado ou não.
+    function institutionalAccount() {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email.lower().matches('[^@]+@([a-z0-9-]+[.])*setrem[.]com[.]br');
+    }
+
+    // Usuário logado, com e-mail institucional JÁ verificado.
+    function signedIn() {
+      return institutionalAccount() && request.auth.token.email_verified == true;
+    }
+
+    function isUser(uid) {
+      return request.auth.uid == uid;
+    }
+
+    // @handle derivado do e-mail do token. O app calcula exatamente igual (EmailPolicy.handleFrom).
+    function tokenHandle() {
+      return request.auth.token.email.lower().split('@')[0].replace('[^a-z0-9._]', '');
+    }
+
+    function isText(v, min, max) {
+      return v is string && v.size() >= min && v.size() <= max;
+    }
+
+    function onlyChanged(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    function exactKeys(data, keys) {
+      return data.keys().hasAll(keys) && data.keys().hasOnly(keys);
+    }
+
+    // Ids de Categories.all (model/Models.kt). Mantenha as duas listas iguais.
+    function validCategory(c) {
+      return c in ['geral', 'matricula', 'financeiro', 'ead', 'biblioteca', 'estagio', 'ti',
+                   'administracao', 'agro', 'saude', 'educacao', 'direito', 'eventos'];
+    }
+
+    // ---------- Perfis ----------
+    // Sem e-mail no documento: perfis são legíveis por todos os usuários verificados.
+
+    match /users/{uid} {
+      allow read: if signedIn();
+
+      // Criado logo após o cadastro, antes da verificação do e-mail (por isso institutionalAccount).
+      allow create: if institutionalAccount()
+        && isUser(uid)
+        && exactKeys(request.resource.data, ['name', 'handle', 'course', 'bio', 'createdAt'])
+        && isText(request.resource.data.name, 1, 50)
+        && isText(request.resource.data.handle, 1, 64)
+        && request.resource.data.handle == tokenHandle()
+        && isText(request.resource.data.course, 0, 60)
+        && isText(request.resource.data.bio, 0, 160)
+        && request.resource.data.createdAt == request.time;
+
+      // handle e createdAt são imutáveis.
+      allow update: if signedIn()
+        && isUser(uid)
+        && onlyChanged(['name', 'course', 'bio'])
+        && isText(request.resource.data.name, 1, 50)
+        && isText(request.resource.data.course, 0, 60)
+        && isText(request.resource.data.bio, 0, 160);
+
+      // Sem exclusão pelo app.
+
+      match /notifications/{notificationId} {
+        allow read: if signedIn() && isUser(uid);
+
+        // O dono apaga qualquer uma. O REMETENTE apaga a própria notificação LIKE/SOLUTION quando
+        // desfaz o evento no mesmo lote (descurtir; desmarcar/trocar a solução), para que o id
+        // determinístico possa ser usado de novo. Doc inexistente (já apagado pelo dono) = no-op.
+        allow delete: if signedIn() && (isUser(uid) || resource == null || senderUndoesEvent(resource.data));
+
+        function senderUndoesEvent(n) {
+          return n.fromUid == request.auth.uid
+            && (
+              (n.type == 'LIKE'
+                && exists(likePath(n.postId, request.auth.uid))
+                && !existsAfter(likePath(n.postId, request.auth.uid)))
+              || (n.type == 'SOLUTION'
+                && get(postPath(n.rootId)).data.solutionId == n.postId
+                && getAfter(postPath(n.rootId)).data.solutionId != n.postId
+                && getAfter(postPath(n.rootId)).data.authorId == request.auth.uid)
+            );
+        }
+
+        // Id determinístico por evento: impede notificações repetidas do mesmo evento.
+        function expectedNotificationId(n) {
+          return (n.type == 'LIKE' && notificationId == 'LIKE_' + n.postId + '_' + request.auth.uid)
+            || (n.type in ['REPLY', 'SOLUTION'] && notificationId == n.type + '_' + n.postId);
+        }
+
+        allow update: if signedIn()
+          && isUser(uid)
+          && onlyChanged(['read'])
+          && request.resource.data.read is bool;
+
+        // Notificação só nasce junto com o evento real (mesmo lote/transação), em nome próprio,
+        // para o dono do post, e com o texto COMPLETO do post como snippet.
+        allow create: if signedIn()
+          && !isUser(uid)
+          && exactKeys(request.resource.data,
+               ['type', 'fromUid', 'fromName', 'postId', 'rootId', 'snippet', 'createdAt', 'read'])
+          && request.resource.data.fromUid == request.auth.uid
+          && request.resource.data.fromName == get(userPath(request.auth.uid)).data.name
+          && request.resource.data.read == false
+          && request.resource.data.createdAt == request.time
+          && isText(request.resource.data.postId, 1, 128)
+          && expectedNotificationId(request.resource.data)
+          && notificationMatchesEvent(request.resource.data, getAfter(postPath(request.resource.data.postId)).data);
+
+        function notificationMatchesEvent(n, post) {
+          return n.rootId == post.rootId
+            && n.snippet == post.text
+            && (
+              // REPLY: a resposta é criada neste lote, pelo remetente, e o destinatário é o autor da pergunta.
+              (n.type == 'REPLY'
+                && !exists(postPath(n.postId))
+                && post.authorId == request.auth.uid
+                && post.parentId == post.rootId
+                && getAfter(postPath(post.rootId)).data.authorId == uid)
+              // LIKE: o like do remetente é criado nesta transação; destinatário é o autor do post.
+              || (n.type == 'LIKE'
+                && !exists(likePath(n.postId, request.auth.uid))
+                && existsAfter(likePath(n.postId, request.auth.uid))
+                && post.authorId == uid)
+              // SOLUTION: o autor da pergunta marca ESTA resposta agora; destinatário é o autor da resposta.
+              || (n.type == 'SOLUTION'
+                && post.parentId == post.rootId
+                && post.authorId == uid
+                && getAfter(postPath(post.rootId)).data.authorId == request.auth.uid
+                && get(postPath(post.rootId)).data.solutionId != n.postId
+                && getAfter(postPath(post.rootId)).data.solutionId == n.postId)
+            );
+        }
+      }
+    }
+
+    // ---------- Perguntas e respostas ----------
+
+    match /posts/{postId} {
+      allow read: if signedIn();
+
+      function validNewPost(d) {
+        let author = get(userPath(request.auth.uid)).data;
+        return exactKeys(d, ['authorId', 'authorName', 'authorHandle', 'authorCourse', 'text', 'category',
+                             'parentId', 'rootId', 'replyCount', 'replyOp', 'likeCount', 'solutionId',
+                             'createdAt'])
+          && d.authorId == request.auth.uid
+          && d.authorName == author.name
+          && d.authorHandle == author.handle
+          && d.authorCourse == author.course
+          && isText(d.text, 1, 500)
+          && d.likeCount == 0
+          && d.replyCount == 0
+          && d.replyOp == null
+          && d.solutionId == null
+          && d.createdAt == request.time
+          && (
+            // Pergunta: categoria da lista fechada.
+            (d.parentId == null && d.rootId == postId && validCategory(d.category))
+            // Resposta: aponta para uma pergunta, herda a categoria dela e, no mesmo lote,
+            // incrementa replyCount com replyOp == id desta resposta.
+            || (d.parentId is string && d.rootId == d.parentId && newReplyOnRoot(d.parentId, d.category))
+          );
+      }
+
+      function newReplyOnRoot(rootId, category) {
+        let before = get(postPath(rootId)).data;
+        let after = getAfter(postPath(rootId)).data;
+        return before.parentId == null
+          && category == before.category
+          && after.replyCount == before.replyCount + 1
+          && after.replyOp == postId;
+      }
+
+      // (a) Só likeCount, ±1, junto com a criação/remoção do like do próprio usuário.
+      function likeCountChange() {
+        return onlyChanged(['likeCount'])
+          && (
+            (request.resource.data.likeCount == resource.data.likeCount + 1
+              && !exists(likePath(postId, request.auth.uid))
+              && existsAfter(likePath(postId, request.auth.uid)))
+            || (request.resource.data.likeCount == resource.data.likeCount - 1
+              && resource.data.likeCount > 0
+              && exists(likePath(postId, request.auth.uid))
+              && !existsAfter(likePath(postId, request.auth.uid)))
+          );
+      }
+
+      // (b) replyCount ±1 só em perguntas, amarrado por replyOp à resposta criada (+1)
+      //     ou excluída (-1) neste mesmo lote.
+      function replyCountChange() {
+        let op = request.resource.data.replyOp;
+        return onlyChanged(['replyCount', 'replyOp'])
+          && resource.data.parentId == null
+          && op is string
+          && (
+            (request.resource.data.replyCount == resource.data.replyCount + 1
+              && !exists(postPath(op))
+              && getAfter(postPath(op)).data.rootId == postId
+              && getAfter(postPath(op)).data.parentId == postId)
+            || (request.resource.data.replyCount == resource.data.replyCount - 1
+              && resource.data.replyCount > 0
+              // Excluir a solução exige zerar solutionId (caminho solutionReplyRemoved).
+              && resource.data.solutionId != op
+              && get(postPath(op)).data.rootId == postId
+              && get(postPath(op)).data.parentId == postId
+              && !existsAfter(postPath(op)))
+          );
+      }
+
+      // (c) Só solutionId, pelo autor da pergunta; null ou uma resposta desta pergunta.
+      function solutionChange() {
+        let s = request.resource.data.solutionId;
+        return onlyChanged(['solutionId'])
+          && resource.data.parentId == null
+          && resource.data.authorId == request.auth.uid
+          && (s == null
+            || (s is string
+              && get(postPath(s)).data.parentId == postId
+              && get(postPath(s)).data.rootId == postId));
+      }
+
+      // (d) A resposta marcada como solução foi excluída neste lote:
+      //     replyCount -1, replyOp = essa resposta e solutionId volta a null.
+      function solutionReplyRemoved() {
+        let op = request.resource.data.replyOp;
+        return onlyChanged(['replyCount', 'replyOp', 'solutionId'])
+          && resource.data.parentId == null
+          && resource.data.solutionId is string
+          && op == resource.data.solutionId
+          && request.resource.data.solutionId == null
+          && request.resource.data.replyCount == resource.data.replyCount - 1
+          && resource.data.replyCount > 0
+          && get(postPath(op)).data.rootId == postId
+          && !existsAfter(postPath(op));
+      }
+
+      allow create: if signedIn() && validNewPost(request.resource.data);
+
+      allow update: if signedIn()
+        && (likeCountChange() || replyCountChange() || solutionChange() || solutionReplyRemoved());
+
+      // Autor do post, ou autor da pergunta (apagando respostas do próprio fio).
+      allow delete: if signedIn()
+        && (resource.data.authorId == request.auth.uid
+          || (resource.data.parentId != null
+            && get(postPath(resource.data.rootId)).data.authorId == request.auth.uid));
+
+      // ---------- "Útil" (curtidas) ----------
+
+      match /likes/{likeUid} {
+        allow get: if signedIn() && isUser(likeUid);
+
+        allow create: if signedIn()
+          && isUser(likeUid)
+          && exactKeys(request.resource.data, ['uid', 'createdAt'])
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && getAfter(postPath(postId)).data.likeCount == get(postPath(postId)).data.likeCount + 1;
+
+        // Remoção acompanha o likeCount -1 (ou limpeza depois que o post foi excluído).
+        allow delete: if signedIn()
+          && isUser(likeUid)
+          && (!existsAfter(postPath(postId))
+            || getAfter(postPath(postId)).data.likeCount == get(postPath(postId)).data.likeCount - 1);
+      }
+    }
+
+    // Consulta "posts que eu marquei como úteis" (collection group). Só os próprios likes.
+    match /{path=**}/likes/{likeUid} {
+      allow list: if signedIn() && resource.data.uid == request.auth.uid;
+    }
+
+    // ---------- Denúncias ----------
+
+    match /reports/{reportId} {
+      // Só criação; a leitura é feita pela moderação no console do Firebase.
+      allow create: if signedIn()
+        && exactKeys(request.resource.data, ['postId', 'reporterId', 'reason', 'createdAt'])
+        && request.resource.data.reporterId == request.auth.uid
+        && isText(request.resource.data.postId, 1, 128)
+        && isText(request.resource.data.reason, 1, 300)
+        && request.resource.data.createdAt == request.time;
+    }
+  }
+}
